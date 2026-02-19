@@ -1,0 +1,49 @@
+name: Deploy infrastructure
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+    inputs:
+      environmentName:
+        description: 'Environment name for Bicep'
+        required: false
+        default: 'dev'
+      location:
+        description: 'Azure location'
+        required: false
+        default: 'westus'
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Login to Azure
+        uses: azure/login@v1
+        with:
+          creds: ${{ secrets.AZURE_CREDENTIALS }}
+
+      - name: Deploy Bicep (subscription scope)
+        run: |
+          AZURE_LOCATION="${{ github.event.inputs.location }}"
+          AZURE_LOCATION="${AZURE_LOCATION:-westus}"
+          ENVIRONMENT_NAME="${{ github.event.inputs.environmentName }}"
+          ENVIRONMENT_NAME="${ENVIRONMENT_NAME:-dev4}"
+
+          az deployment sub create \
+            --name "infra-${{ github.run_id }}" \
+            --location "$AZURE_LOCATION" \
+            --template-file infra/main.bicep \
+            --parameters environmentName="$ENVIRONMENT_NAME" location="$AZURE_LOCATION" runningOnGitHub=true \
+            --query 'properties.outputs' -o json > /tmp/bicep-outputs.json
+
+          echo "--- Raw Bicep outputs ---"
+          cat /tmp/bicep-outputs.json
+
+          # Write every Bicep output to $GITHUB_ENV using jq
+          jq -r 'to_entries[] | "\(.key)=\(.value.value)"' /tmp/bicep-outputs.json >> "$GITHUB_ENV"
+
+          echo "Bicep outputs written to GITHUB_ENV"

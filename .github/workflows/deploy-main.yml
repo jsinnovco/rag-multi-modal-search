@@ -1,0 +1,230 @@
+name: Deploy main (models, notebook, agent)
+
+on:
+  workflow_dispatch:
+    inputs:
+      environmentName:
+        description: 'Environment name for Bicep'
+        required: false
+        default: 'dev'
+      location:
+        description: 'Azure location'
+        required: false
+        default: 'westus'
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Login to Azure
+        uses: azure/login@v1
+        with:
+          creds: ${{ secrets.AZURE_CREDENTIALS }}
+
+      # ------------------------------------
+      # Re-read Bicep outputs so env vars are available
+      # ------------------------------------
+      - name: Read Bicep outputs
+        run: |
+          AZURE_LOCATION="${{ github.event.inputs.location }}"
+          AZURE_LOCATION="${AZURE_LOCATION:-westus}"
+          ENVIRONMENT_NAME="${{ github.event.inputs.environmentName }}"
+          ENVIRONMENT_NAME="${ENVIRONMENT_NAME:-dev4}"
+
+          az deployment sub show \
+            --name "$(az deployment sub list --location "$AZURE_LOCATION" \
+                      --query "[?starts_with(name,'infra-')].name | sort(@) | [-1]" -o tsv)" \
+            --query 'properties.outputs' -o json > /tmp/bicep-outputs.json \
+          || echo "Could not read last infra deployment; relying on ENV secret"
+
+          if [ -s /tmp/bicep-outputs.json ]; then
+            jq -r 'to_entries[] | "\(.key)=\(.value.value)"' /tmp/bicep-outputs.json >> "$GITHUB_ENV"
+          fi
+
+      # ------------------------------------
+      # Load .env from single secret
+      # ------------------------------------
+      - name: Load ENV secret and align variable names
+        shell: bash
+        run: |
+          echo "${{ secrets.ENV }}" > .env
+          while IFS= read -r line || [[ -n "$line" ]]; do
+            [[ -z "$line" || "$line" == \#* ]] && continue
+            echo "$line" >> "$GITHUB_ENV"
+          done < .env
+
+          grep -q '^MODEL_DEPLOYMENT_NAME=' .env \
+            || echo "MODEL_DEPLOYMENT_NAME=gpt-4o" >> "$GITHUB_ENV"
+          grep -q '^EMBEDDING_MODEL_DEPLOYMENT_NAME=' .env \
+            || echo "EMBEDDING_MODEL_DEPLOYMENT_NAME=text-embedding-ada-002" >> "$GITHUB_ENV"
+
+          EMBED_NAME=$(grep '^EMBEDDING_MODEL_DEPLOYMENT_NAME=' .env | cut -d= -f2-)
+          EMBED_NAME="${EMBED_NAME:-text-embedding-ada-002}"
+          echo "AZURE_OPENAI_EMBEDDING_DEPLOYMENT_NAME=${EMBED_NAME}" >> "$GITHUB_ENV"
+          echo "AZURE_OPENAI_EMBEDDING_API_VERSION=2023-05-15" >> "$GITHUB_ENV"
+
+          CHAT_NAME=$(grep '^MODEL_DEPLOYMENT_NAME=' .env | cut -d= -f2-)
+          CHAT_NAME="${CHAT_NAME:-gpt-4o}"
+          echo "AZURE_OPENAI_CHAT_DEPLOYMENT_NAME=${CHAT_NAME}" >> "$GITHUB_ENV"
+
+          echo "ENV loaded and written to GITHUB_ENV"
+
+      # ------------------------------------
+      # Create Foundry project (no Hub needed)
+      # ------------------------------------
+      - name: Create Foundry project
+        run: |
+          az config set extension.use_dynamic_install=yes_without_prompt
+
+          # Derive the project name from the AI service name
+          PROJECT_NAME="${FOUNDRY_RESOURCE_NAME}-project"
+
+          az ml workspace create \
+            --name "$PROJECT_NAME" \
+            --resource-group "$FOUNDRY_RESOURCE_GROUP" \
+            --location "$AZURE_LOCATION" \
+          || echo "Foundry project may already exist; continuing"
+
+          echo "PROJECT_NAME=${PROJECT_NAME}" >> "$GITHUB_ENV"
+          echo "Foundry project '${PROJECT_NAME}' ensured"
+          
+  # ------------------------------------
+      # Deploy model deployments
+      # ------------------------------------
+      - name: Deploy 2 model deployments (gpt-4o + embeddings ada-002)
+        shell: bash
+        run: |
+          : "${FOUNDRY_RESOURCE_NAME:?Missing FOUNDRY_RESOURCE_NAME in ENV secret}"
+          : "${FOUNDRY_RESOURCE_GROUP:?Missing FOUNDRY_RESOURCE_GROUP in ENV secret}"
+
+          CHAT_DEPLOYMENT="${MODEL_DEPLOYMENT_NAME}"
+          EMBED_DEPLOYMENT="${EMBEDDING_MODEL_DEPLOYMENT_NAME}"
+
+          echo "Deploying chat model: gpt-4o as deployment '${CHAT_DEPLOYMENT}'"
+          az cognitiveservices account deployment create \
+            -g "${FOUNDRY_RESOURCE_GROUP}" \
+            -n "${FOUNDRY_RESOURCE_NAME}" \
+            --deployment-name "${CHAT_DEPLOYMENT}" \
+            --model-name "gpt-4o" \
+            --model-version "2024-08-06" \
+            --model-format "OpenAI" \
+            --sku-name "GlobalStandard" \
+            --sku-capacity 1 \
+          || echo "Chat deployment may already exist; continuing"
+
+          echo "Deploying embeddings model: text-embedding-ada-002 as deployment '${EMBED_DEPLOYMENT}'"
+          az cognitiveservices account deployment create \
+            -g "${FOUNDRY_RESOURCE_GROUP}" \
+            -n "${FOUNDRY_RESOURCE_NAME}" \
+            --deployment-name "${EMBED_DEPLOYMENT}" \
+            --model-name "text-embedding-ada-002" \
+            --model-version "2" \
+            --model-format "OpenAI" \
+            --sku-name "Standard" \
+            --sku-capacity 1 \
+          || echo "Embedding deployment may already exist; continuing"
+
+          echo "Waiting 30s for deployment propagation..."
+          sleep 30
+          echo "Model deployments ensured"
+
+      # ------------------------------------
+      # Python setup
+      # ------------------------------------
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install jupyter papermill
+          pip install azure-identity azure-ai-projects azure-ai-agents azure-search-documents
+
+      # Create Foundry agent
+      # ------------------------------------
+      - name: Create Foundry agent
+        run: |
+          python create_agent.py
+
+      # ------------------------------------
+      # Run notebook
+      # ------------------------------------
+      - name: Run runbook script
+        run: |
+          python python/runbook.py
+
+      # ------------------------------------
+      # Run notebook
+      # ------------------------------------
+      # - name: Debug – verify env vars for notebook
+      #   run: |
+      #     echo "AZURE_SEARCH_ENDPOINT=${AZURE_SEARCH_ENDPOINT:-(NOT SET)}"
+      #     echo "AZURE_OPENAI_ENDPOINT=${AZURE_OPENAI_ENDPOINT:-(NOT SET)}"
+      #     echo "AZURE_OPENAI_EMBEDDING_DEPLOYMENT_NAME=${AZURE_OPENAI_EMBEDDING_DEPLOYMENT_NAME:-(NOT SET)}"
+      #     echo "AZURE_OPENAI_CHAT_DEPLOYMENT_NAME=${AZURE_OPENAI_CHAT_DEPLOYMENT_NAME:-(NOT SET)}"
+      #     echo "AZURE_AI_SERVICE_ENDPOINT=${AZURE_AI_SERVICE_ENDPOINT:-(NOT SET)}"
+      #     echo "AZURE_SEARCH_INDEX_NAME=${AZURE_SEARCH_INDEX_NAME:-(NOT SET)}"
+
+      # - name: Pre-check input files in data folder
+      #   run: |
+      #     if [ ! -d data ]; then
+      #       echo "data/ folder not found"; exit 1
+      #     fi
+
+      #     file_count=$(find data -type f | wc -l | tr -d ' ')
+      #     echo "Found $file_count file(s) under data/"
+      #     find data -type f -maxdepth 2 | head -n 50
+
+      #     if [ "$file_count" -eq 0 ]; then
+      #       echo "No input files found in data/. Notebook indexing will produce zero documents."; exit 1
+      #     fi
+
+      # - name: Run multimodal RAG notebook
+      #   run: |
+      #     mkdir -p artifacts
+      #     cd notebooks
+      #     papermill search_with_multimodal_RAG.ipynb \
+      #                ../artifacts/search_with_multimodal_RAG.out.ipynb \
+      #                --log-output
+
+      # - name: Verify indexed document count
+      #   run: |
+      #     python - <<'PY'
+      #     import os
+      #     from azure.identity import DefaultAzureCredential
+      #     from azure.search.documents import SearchClient
+
+      #     endpoint = os.environ.get("AZURE_SEARCH_ENDPOINT")
+      #     index_name = os.environ.get("AZURE_SEARCH_INDEX_NAME", "sample-doc-index")
+
+      #     if not endpoint:
+      #       raise SystemExit("AZURE_SEARCH_ENDPOINT is not set")
+
+      #     client = SearchClient(endpoint=endpoint, index_name=index_name, credential=DefaultAzureCredential())
+      #     count = client.get_document_count()
+      #     print(f"Indexed documents in '{index_name}': {count}")
+
+      #     if count == 0:
+      #       raise SystemExit("Index is empty after notebook run. Preprocess/embed/index likely did not produce documents.")
+      #     PY
+
+      # # ------------------------------------
+      # # Ensure ML workspace exists
+      # # ------------------------------------
+      # # - name: Ensure ML workspace exists
+      # #   run: |
+      # #     az config set extension.use_dynamic_install=yes_without_prompt
+      # #     PROJECT_NAME=$(echo "$PROJECT_ENDPOINT" | grep -oP 'projects/\K[^/]+')
+      # #     az ml workspace create \
+      # #       --name "$PROJECT_NAME" \
+      # #       --resource-group "$FOUNDRY_RESOURCE_GROUP" \
+      # #       --location "$AZURE_LOCATION" \
+      # #     || echo "Workspace may already exist; continuing"
+
+
